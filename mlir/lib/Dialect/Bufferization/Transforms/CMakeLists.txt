@@ -34,10 +34,13 @@ add_mlir_dialect_library(MLIRBufferizationTransforms
   MLIRBufferizationDialect
   MLIRCallInterfaces
   MLIRControlFlowInterfaces
+  MLIRDestinationStyleOpInterface
+  MLIRDialectUtils
   MLIRFuncDialect
   MLIRFunctionInterfaces
   MLIRInferTypeOpInterface
   MLIRIR
+  MLIRLoopLikeInterface
   MLIRMemRefAllocationOpInterfaceImpl
   MLIRMemRefDialect
   MLIRPass
