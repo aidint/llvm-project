@@ -123,11 +123,22 @@ func.func @insertion_point_outside_loop(%t : tensor<?xf32>, %sz : index,
 
 // -----
 
-// EmptyTensorElimination does not currently apply to chains where the type is
-// changing. (Casts are supported.) This test just ensures that we do not crash
-// or generate IR that does not verify.
+// The tensor.empty is replaced with the inverse reshape of the destination
+// subset.
 
-// CHECK-LABEL: func @shape_mismatch
+//      CHECK-LABEL: func @shape_mismatch(
+//       CHECK-SAME:     %[[t:.*]]: memref<5x6x128xf32,
+//        CHECK-NOT:   memref.alloc
+//            CHECK:   %[[sv:.*]] = memref.subview %[[t]][2, 3, 0] [1, 1, 128] [1, 1, 1]
+//            CHECK:   %[[collapsed:.*]] = memref.collapse_shape %[[sv]] {{\[}}[0, 1, 2]]
+//            CHECK:   linalg.fill {{.*}} outs(%[[collapsed]]
+//        CHECK-NOT:   memref.copy
+//            CHECK:   return %[[t]]
+// CHECK-ELIM-LABEL: func @shape_mismatch(
+//  CHECK-ELIM-SAME:     %[[t:.*]]: tensor<5x6x128xf32>
+//       CHECK-ELIM:   %[[slice:.*]] = tensor.extract_slice %[[t]][2, 3, 0] [1, 1, 128] [1, 1, 1]
+//       CHECK-ELIM:   %[[collapsed:.*]] = tensor.collapse_shape %[[slice]] {{\[}}[0, 1, 2]]
+//       CHECK-ELIM:   linalg.fill {{.*}} outs(%[[collapsed]]
 func.func @shape_mismatch(%t: tensor<5x6x128xf32>) -> tensor<5x6x128xf32> {
   %cst = arith.constant 8.0 : f32
   %0 = tensor.empty() : tensor<128xf32>
@@ -137,6 +148,265 @@ func.func @shape_mismatch(%t: tensor<5x6x128xf32>) -> tensor<5x6x128xf32> {
   %3 = tensor.insert_slice %2 into %t[2, 3, 0][1, 1, 128][1, 1, 1]
       : tensor<1x1x128xf32> into tensor<5x6x128xf32>
   return %3 : tensor<5x6x128xf32>
+}
+
+// -----
+
+// The dynamic output size of the inverse tensor.expand_shape is taken from the
+// tensor.empty.
+
+//      CHECK-LABEL: func @collapse_shape_dynamic(
+//       CHECK-SAME:     %[[m:.*]]: memref<?x512xf32>, %[[seq:.*]]: index
+//        CHECK-NOT:   memref.alloc
+//            CHECK:   %[[sv:.*]] = memref.subview %[[m]][0, 0] [%[[seq]], 512] [1, 1]
+//            CHECK:   %[[expanded:.*]] = memref.expand_shape %[[sv]] {{\[}}[0], [1, 2]] output_shape [%[[seq]], 8, 64]
+//            CHECK:   linalg.fill {{.*}} outs(%[[expanded]]
+//        CHECK-NOT:   memref.copy
+//            CHECK:   return
+// CHECK-ELIM-LABEL: func @collapse_shape_dynamic(
+//  CHECK-ELIM-SAME:     %{{.*}}: memref<?x512xf32>, %[[seq:.*]]: index
+//       CHECK-ELIM:   %[[slice:.*]] = tensor.extract_slice %{{.*}}[0, 0] [%[[seq]], 512] [1, 1]
+//       CHECK-ELIM:   %[[expanded:.*]] = tensor.expand_shape %[[slice]] {{\[}}[0], [1, 2]] output_shape [%[[seq]], 8, 64]
+//       CHECK-ELIM:   linalg.fill {{.*}} outs(%[[expanded]]
+func.func @collapse_shape_dynamic(%m: memref<?x512xf32>, %seq: index, %f: f32) -> tensor<?x512xf32> {
+  %t = bufferization.to_tensor %m restrict writable : memref<?x512xf32> to tensor<?x512xf32>
+  %0 = tensor.empty(%seq) : tensor<?x8x64xf32>
+  %1 = linalg.fill ins(%f : f32) outs(%0 : tensor<?x8x64xf32>) -> tensor<?x8x64xf32>
+  %2 = tensor.collapse_shape %1 [[0], [1, 2]]
+      : tensor<?x8x64xf32> into tensor<?x512xf32>
+  %3 = tensor.insert_slice %2 into %t[0, 0][%seq, 512][1, 1]
+      : tensor<?x512xf32> into tensor<?x512xf32>
+  return %3 : tensor<?x512xf32>
+}
+
+// -----
+
+// The inverse memref.expand_shape is valid, but the memref.collapse_shape after
+// the linalg.fill is not known to be contiguous if the strides are dynamic.
+
+// CHECK-ELIM-LABEL: func @collapse_shape_dynamic_layout(
+//       CHECK-ELIM:   %[[empty:.*]] = tensor.empty
+//       CHECK-ELIM:   linalg.fill {{.*}} outs(%[[empty]]
+func.func @collapse_shape_dynamic_layout(%t: tensor<?x512xf32>, %seq: index, %f: f32) -> tensor<?x512xf32> {
+  %0 = tensor.empty(%seq) : tensor<?x8x64xf32>
+  %1 = linalg.fill ins(%f : f32) outs(%0 : tensor<?x8x64xf32>) -> tensor<?x8x64xf32>
+  %2 = tensor.collapse_shape %1 [[0], [1, 2]]
+      : tensor<?x8x64xf32> into tensor<?x512xf32>
+  %3 = tensor.insert_slice %2 into %t[0, 0][%seq, 512][1, 1]
+      : tensor<?x512xf32> into tensor<?x512xf32>
+  return %3 : tensor<?x512xf32>
+}
+
+// -----
+
+// The destination subset is not contiguous, so it cannot be collapsed.
+
+// CHECK-ELIM-LABEL: func @expand_shape_non_contiguous_subset(
+//       CHECK-ELIM:   %[[empty:.*]] = tensor.empty
+//       CHECK-ELIM:   linalg.fill {{.*}} outs(%[[empty]]
+func.func @expand_shape_non_contiguous_subset(%m: memref<8x128xf32>, %f: f32) -> tensor<8x128xf32> {
+  %t = bufferization.to_tensor %m restrict writable : memref<8x128xf32> to tensor<8x128xf32>
+  %0 = tensor.empty() : tensor<512xf32>
+  %1 = linalg.fill ins(%f : f32) outs(%0 : tensor<512xf32>) -> tensor<512xf32>
+  %2 = tensor.expand_shape %1 [[0, 1]] output_shape [8, 64]
+      : tensor<512xf32> into tensor<8x64xf32>
+  %3 = tensor.insert_slice %2 into %t[0, 0][8, 64][1, 1]
+      : tensor<8x64xf32> into tensor<8x128xf32>
+  return %3 : tensor<8x128xf32>
+}
+
+// -----
+
+// Sizes that are dynamic after a cast are still known to be static.
+
+// CHECK-ELIM-LABEL: func @reshape_and_casts(
+//       CHECK-ELIM:   %[[slice:.*]] = tensor.extract_slice
+//       CHECK-ELIM:   %[[expanded:.*]] = tensor.expand_shape %[[slice]] {{\[}}[0], [1, 2]] output_shape [2, 8, 64]
+//       CHECK-ELIM:   linalg.fill {{.*}} outs(%[[expanded]]
+func.func @reshape_and_casts(%m: memref<4x512xf32>, %f: f32) -> tensor<4x512xf32> {
+  %t = bufferization.to_tensor %m restrict writable : memref<4x512xf32> to tensor<4x512xf32>
+  %0 = tensor.empty() : tensor<2x8x64xf32>
+  %1 = linalg.fill ins(%f : f32) outs(%0 : tensor<2x8x64xf32>) -> tensor<2x8x64xf32>
+  %2 = tensor.cast %1 : tensor<2x8x64xf32> to tensor<?x?x64xf32>
+  %3 = tensor.collapse_shape %2 [[0], [1, 2]]
+      : tensor<?x?x64xf32> into tensor<?x?xf32>
+  %4 = tensor.cast %3 : tensor<?x?xf32> to tensor<2x512xf32>
+  %5 = tensor.insert_slice %4 into %t[1, 0][2, 512][1, 1]
+      : tensor<2x512xf32> into tensor<4x512xf32>
+  return %5 : tensor<4x512xf32>
+}
+
+// -----
+
+// Static sizes survive a cast to an unranked tensor and back...
+
+// CHECK-ELIM-LABEL: func @reshape_and_unranked_cast(
+//       CHECK-ELIM:   %[[slice:.*]] = tensor.extract_slice
+//       CHECK-ELIM:   %[[collapsed:.*]] = tensor.collapse_shape %[[slice]]
+//       CHECK-ELIM:   linalg.fill {{.*}} outs(%[[collapsed]]
+func.func @reshape_and_unranked_cast(%t: tensor<5x6x128xf32>, %f: f32) -> tensor<5x6x128xf32> {
+  %0 = tensor.empty() : tensor<128xf32>
+  %1 = linalg.fill ins(%f : f32) outs(%0 : tensor<128xf32>) -> tensor<128xf32>
+  %2 = tensor.cast %1 : tensor<128xf32> to tensor<*xf32>
+  %3 = tensor.cast %2 : tensor<*xf32> to tensor<128xf32>
+  %4 = tensor.expand_shape %3 [[0, 1, 2]] output_shape [1, 1, 128]
+      : tensor<128xf32> into tensor<1x1x128xf32>
+  %5 = tensor.insert_slice %4 into %t[2, 3, 0][1, 1, 128][1, 1, 1]
+      : tensor<1x1x128xf32> into tensor<5x6x128xf32>
+  return %5 : tensor<5x6x128xf32>
+}
+
+// -----
+
+// ... but dynamic sizes do not, so there is no output size for the inverse
+// tensor.expand_shape.
+
+// CHECK-ELIM-LABEL: func @reshape_size_lost_in_unranked_cast(
+//       CHECK-ELIM:   %[[empty:.*]] = tensor.empty
+//       CHECK-ELIM:   linalg.fill {{.*}} outs(%[[empty]]
+func.func @reshape_size_lost_in_unranked_cast(%m: memref<?x128xf32>, %n: index, %f: f32) -> tensor<?x128xf32> {
+  %t = bufferization.to_tensor %m restrict writable : memref<?x128xf32> to tensor<?x128xf32>
+  %0 = tensor.empty(%n) : tensor<?x1x128xf32>
+  %1 = linalg.fill ins(%f : f32) outs(%0 : tensor<?x1x128xf32>) -> tensor<?x1x128xf32>
+  %2 = tensor.cast %1 : tensor<?x1x128xf32> to tensor<*xf32>
+  %3 = tensor.cast %2 : tensor<*xf32> to tensor<?x1x128xf32>
+  %4 = tensor.collapse_shape %3 [[0, 1], [2]]
+      : tensor<?x1x128xf32> into tensor<?x128xf32>
+  %5 = tensor.insert_slice %4 into %t[0, 0][%n, 128][1, 1]
+      : tensor<?x128xf32> into tensor<?x128xf32>
+  return %5 : tensor<?x128xf32>
+}
+
+// -----
+
+// There is no single chain of reshapes that could be inverted.
+
+// CHECK-ELIM-LABEL: func @reshape_multiple_paths(
+//       CHECK-ELIM:   %[[empty:.*]] = tensor.empty
+//       CHECK-ELIM:   linalg.fill {{.*}} outs(%[[empty]]
+func.func @reshape_multiple_paths(%t: tensor<5x6x128xf32>, %c: i1, %f: f32) -> tensor<5x6x128xf32> {
+  %0 = tensor.empty() : tensor<128xf32>
+  %1 = linalg.fill ins(%f : f32) outs(%0 : tensor<128xf32>) -> tensor<128xf32>
+  %2 = tensor.expand_shape %1 [[0, 1, 2]] output_shape [1, 1, 128]
+      : tensor<128xf32> into tensor<1x1x128xf32>
+  %3 = tensor.expand_shape %1 [[0, 1, 2]] output_shape [1, 1, 128]
+      : tensor<128xf32> into tensor<1x1x128xf32>
+  %4 = arith.select %c, %2, %3 : tensor<1x1x128xf32>
+  %5 = tensor.insert_slice %4 into %t[2, 3, 0][1, 1, 128][1, 1, 1]
+      : tensor<1x1x128xf32> into tensor<5x6x128xf32>
+  return %5 : tensor<5x6x128xf32>
+}
+
+// -----
+
+// There is a cycle through the subset insertion's source via the CFG
+// back-edge, so there is no unique path from the tensor.empty to the source.
+
+// CHECK-ELIM-LABEL: func @reshape_cycle_through_source(
+//       CHECK-ELIM:   %[[empty:.*]] = tensor.empty
+//       CHECK-ELIM:   tensor.expand_shape %[[empty]]
+func.func @reshape_cycle_through_source(%t: tensor<5x6x128xf32>, %c: i1, %f: f32) -> tensor<5x6x128xf32> {
+  %0 = tensor.empty() : tensor<128xf32>
+  %1 = tensor.expand_shape %0 [[0, 1, 2]] output_shape [1, 1, 128]
+      : tensor<128xf32> into tensor<1x1x128xf32>
+  cf.br ^loop(%1 : tensor<1x1x128xf32>)
+^loop(%arg: tensor<1x1x128xf32>):
+  %2 = linalg.fill ins(%f : f32) outs(%arg : tensor<1x1x128xf32>) -> tensor<1x1x128xf32>
+  cf.cond_br %c, ^loop(%2 : tensor<1x1x128xf32>), ^exit
+^exit:
+  %3 = tensor.insert_slice %2 into %t[2, 3, 0][1, 1, 128][1, 1, 1]
+      : tensor<1x1x128xf32> into tensor<5x6x128xf32>
+  return %3 : tensor<5x6x128xf32>
+}
+
+// -----
+
+// %n is needed by the inverse tensor.expand_shape, so it is moved before the
+// linalg.fill.
+
+// CHECK-ELIM-LABEL: func @reshape_move_output_size(
+//       CHECK-ELIM:   %[[n:.*]] = arith.divui
+//       CHECK-ELIM:   %[[expanded:.*]] = tensor.expand_shape %{{.*}} output_shape [%[[n]], 2, 64]
+//       CHECK-ELIM:   %[[collapsed:.*]] = tensor.collapse_shape %[[expanded]]
+//       CHECK-ELIM:   linalg.fill {{.*}} outs(%[[collapsed]]
+func.func @reshape_move_output_size(%m: memref<?x64xf32>, %sz: index, %f: f32) -> tensor<?x64xf32> {
+  %t = bufferization.to_tensor %m restrict writable : memref<?x64xf32> to tensor<?x64xf32>
+  %0 = tensor.empty(%sz) : tensor<?x64xf32>
+  %1 = linalg.fill ins(%f : f32) outs(%0 : tensor<?x64xf32>) -> tensor<?x64xf32>
+  %c2 = arith.constant 2 : index
+  %n = arith.divui %sz, %c2 : index
+  %2 = tensor.expand_shape %1 [[0, 1], [2]] output_shape [%n, 2, 64]
+      : tensor<?x64xf32> into tensor<?x2x64xf32>
+  %3 = tensor.collapse_shape %2 [[0, 1], [2]]
+      : tensor<?x2x64xf32> into tensor<?x64xf32>
+  %4 = tensor.insert_slice %3 into %t[0, 0][%sz, 64][1, 1]
+      : tensor<?x64xf32> into tensor<?x64xf32>
+  return %4 : tensor<?x64xf32>
+}
+
+// -----
+
+// The result of an scf.forall has the same dynamic sizes as its shared_outs.
+
+// CHECK-ELIM-LABEL: func @reshape_after_forall(
+//  CHECK-ELIM-SAME:     %{{.*}}: memref<?x512xf32>, %[[n:.*]]: index
+//       CHECK-ELIM:   %[[expanded:.*]] = tensor.expand_shape %{{.*}} output_shape [%[[n]], 8, 64]
+//       CHECK-ELIM:   scf.forall {{.*}} shared_outs(%{{.*}} = %[[expanded]])
+func.func @reshape_after_forall(%m: memref<?x512xf32>, %n: index, %f: f32) -> tensor<?x512xf32> {
+  %t = bufferization.to_tensor %m restrict writable : memref<?x512xf32> to tensor<?x512xf32>
+  %0 = tensor.empty(%n) : tensor<?x8x64xf32>
+  %1 = scf.forall (%iv) in (%n) shared_outs(%o = %0) -> tensor<?x8x64xf32> {
+    %slice = tensor.extract_slice %o[%iv, 0, 0][1, 8, 64][1, 1, 1]
+        : tensor<?x8x64xf32> to tensor<8x64xf32>
+    %filled = linalg.fill ins(%f : f32) outs(%slice : tensor<8x64xf32>) -> tensor<8x64xf32>
+    scf.forall.in_parallel {
+      tensor.parallel_insert_slice %filled into %o[%iv, 0, 0][1, 8, 64][1, 1, 1]
+          : tensor<8x64xf32> into tensor<?x8x64xf32>
+    }
+  }
+  %2 = tensor.collapse_shape %1 [[0], [1, 2]]
+      : tensor<?x8x64xf32> into tensor<?x512xf32>
+  %3 = tensor.insert_slice %2 into %t[0, 0][%n, 512][1, 1]
+      : tensor<?x512xf32> into tensor<?x512xf32>
+  return %3 : tensor<?x512xf32>
+}
+
+// -----
+
+// The inverse reshape is not built inside of the loop.
+
+// CHECK-ELIM-LABEL: func @reshape_in_loop(
+//       CHECK-ELIM:   %[[expanded:.*]] = tensor.expand_shape
+//       CHECK-ELIM:   scf.for
+//       CHECK-ELIM:     linalg.fill {{.*}} outs(%[[expanded]]
+func.func @reshape_in_loop(%m: memref<4x512xf32>, %lb: index, %ub: index, %step: index, %f: f32) {
+  %0 = tensor.empty() : tensor<4x8x64xf32>
+  scf.for %iv = %lb to %ub step %step {
+    %1 = linalg.fill ins(%f : f32) outs(%0 : tensor<4x8x64xf32>) -> tensor<4x8x64xf32>
+    %2 = tensor.collapse_shape %1 [[0], [1, 2]]
+        : tensor<4x8x64xf32> into tensor<4x512xf32>
+    bufferization.materialize_in_destination %2 in restrict writable %m
+        : (tensor<4x512xf32>, memref<4x512xf32>) -> ()
+  }
+  return
+}
+
+// -----
+
+// CHECK-ELIM-LABEL: func @reshape_materialize_in_destination_buffer(
+//  CHECK-ELIM-SAME:     %[[m:.*]]: memref<?x512xf32>, %[[seq:.*]]: index
+//       CHECK-ELIM:   %[[dest:.*]] = bufferization.to_tensor %[[m]] restrict writable
+//       CHECK-ELIM:   %[[expanded:.*]] = tensor.expand_shape %[[dest]] {{.*}} output_shape [%[[seq]], 8, 64]
+//       CHECK-ELIM:   linalg.fill {{.*}} outs(%[[expanded]]
+//       CHECK-ELIM:   bufferization.materialize_in_destination {{.*}} in writable %[[m]]
+func.func @reshape_materialize_in_destination_buffer(%m: memref<?x512xf32>, %seq: index, %f: f32) {
+  %0 = tensor.empty(%seq) : tensor<?x8x64xf32>
+  %1 = linalg.fill ins(%f : f32) outs(%0 : tensor<?x8x64xf32>) -> tensor<?x8x64xf32>
+  %2 = tensor.collapse_shape %1 [[0], [1, 2]]
+      : tensor<?x8x64xf32> into tensor<?x512xf32>
+  bufferization.materialize_in_destination %2 in restrict writable %m
+      : (tensor<?x512xf32>, memref<?x512xf32>) -> ()
+  return
 }
 
 // -----

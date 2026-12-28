@@ -44,6 +44,8 @@ LogicalResult eliminateEmptyTensors(RewriterBase &rewriter, Operation *op);
 /// This function should guarantee the legality of the replacement,
 /// i.e. the replacement should dominate the user of the `emptyTensorOp`
 /// being eliminated.
+/// If the tensor is reshaped before it is inserted into the destination, the
+/// inverse reshapes are applied to the returned value.
 using ControlBuildSubsetExtractionFn =
     std::function<Value(RewriterBase &, SubsetInsertionOpInterface,
                         tensor::EmptyOp emptyTensorOp, Operation *user)>;

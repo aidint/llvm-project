@@ -496,11 +496,13 @@ public:
   /// { 2, 7, 8, 5 }
   ///
   /// Additional stopping conditions for the traversal can be specified in
-  /// `config`.
+  /// `config`. If provided, `followFn` is called with a visited Value and each
+  /// of its aliasing OpOperands that `config` allows to be followed. The
+  /// OpOperand is followed if and only if `followFn` returns "true".
   SetVector<Value> findValueInReverseUseDefChain(
       OpOperand *opOperand, llvm::function_ref<bool(Value)> condition,
       TraversalConfig config = TraversalConfig(),
-      llvm::DenseSet<OpOperand *> *visitedOpOperands = nullptr) const;
+      llvm::function_ref<bool(Value, OpOperand *)> followFn = nullptr) const;
 
   /// Find the values that may define the contents of the given value at
   /// runtime. A block argument is always a definition. An OpResult is a

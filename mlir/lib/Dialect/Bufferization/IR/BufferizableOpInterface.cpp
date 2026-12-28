@@ -607,20 +607,16 @@ bool AnalysisState::isValueRead(Value value) const {
 // Starting from `opOperand`, follow the use-def chain in reverse, always
 // selecting the aliasing OpOperands. Find and return Values for which
 // `condition` evaluates to true. Uses of such matching Values are not
-// traversed any further, the visited aliasing opOperands will be preserved
-// through `visitedOpOperands`.
+// traversed any further. If provided, `followFn` decides whether to follow each
+// aliasing OpOperand that `config` allows to be followed.
 llvm::SetVector<Value> AnalysisState::findValueInReverseUseDefChain(
     OpOperand *opOperand, llvm::function_ref<bool(Value)> condition,
-    TraversalConfig config,
-    llvm::DenseSet<OpOperand *> *visitedOpOperands) const {
+    TraversalConfig config, llvm::function_ref<bool(Value, OpOperand *)> followFn) const {
   assert(llvm::isa<TensorLikeType>(opOperand->get().getType()) &&
          "expected TensorLikeType");
   llvm::DenseSet<Value> visited;
   llvm::SetVector<Value> result, workingSet;
   workingSet.insert(opOperand->get());
-
-  if (visitedOpOperands)
-    visitedOpOperands->insert(opOperand);
 
   while (!workingSet.empty()) {
     Value value = workingSet.pop_back_val();
@@ -683,9 +679,14 @@ llvm::SetVector<Value> AnalysisState::findValueInReverseUseDefChain(
         continue;
       }
 
+      if (followFn && !followFn(value, a.opOperand)) {
+        // Stop iterating if `followFn` rejects the alias.
+        if (config.alwaysIncludeLeaves)
+          result.insert(value);
+        continue;
+      }
+
       workingSet.insert(a.opOperand->get());
-      if (visitedOpOperands)
-        visitedOpOperands->insert(a.opOperand);
     }
   }
 
